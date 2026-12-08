@@ -875,6 +875,106 @@ class MarketDataService : public Service {
       std::vector<Message> messageList;
       CCAPI_LOGGER_TRACE("optionMap = " + toString(optionMap));
       int maxMarketDepth = std::stoi(optionMap.at(CCAPI_MARKET_DEPTH_MAX));
+      const bool shouldConflateEarly = optionMap.at(CCAPI_CONFLATE_INTERVAL_MILLISECONDS) != CCAPI_CONFLATE_INTERVAL_MILLISECONDS_DEFAULT;
+      const bool l2UpdateIsReplace = this->l2UpdateIsReplaceByConnectionIdChannelIdSymbolIdMap[wsConnectionPtr->id][channelId][symbolId];
+      const bool returnUpdate = optionMap.at(CCAPI_MARKET_DEPTH_RETURN_UPDATE) == CCAPI_MARKET_DEPTH_RETURN_UPDATE_ENABLE;
+      const int alignDepth = this->shouldAlignSnapshot
+                                 ? this->marketDepthSubscribedToExchangeByConnectionIdChannelIdSymbolIdMap.at(wsConnectionPtr->id).at(channelId).at(symbolId)
+                                 : 0;
+      const std::size_t maxDepthSz = maxMarketDepth > 0 ? static_cast<std::size_t>(maxMarketDepth) : 0;
+      auto countInputSide = [&](MarketDataMessage::DataType dt) -> std::size_t {
+        auto it = input.find(dt);
+        return it == input.end() ? 0 : it->second.size();
+      };
+      const bool useFastDelta =
+          !shouldConflateEarly && !l2UpdateIsReplace && returnUpdate && field == CCAPI_MARKET_DEPTH &&
+          snapshotBid.size() <= maxDepthSz && snapshotAsk.size() <= maxDepthSz &&
+          (this->shouldAlignSnapshot
+               ? (alignDepth > 0 && static_cast<std::size_t>(alignDepth) <= maxDepthSz)
+               : (snapshotBid.size() + countInputSide(MarketDataMessage::DataType::BID) <= maxDepthSz &&
+                  snapshotAsk.size() + countInputSide(MarketDataMessage::DataType::ASK) <= maxDepthSz));
+      if (useFastDelta) {
+        // O(k log N) incremental delta path: avoids deep-copying the full top-N bid/ask maps and
+        // scanning all N levels when only k levels changed. Equivalent to calculateMarketDepthUpdate
+        // because snapshot size <= maxMarketDepth both before and after (including alignSnapshot evictions).
+        std::vector<Element> elementList;
+        auto applyFastSide = [&](bool isBid, std::map<Decimal, std::string>& snapshot,
+                                 const std::vector<MarketDataMessage::TypeForDataPoint>* detail) {
+          std::map<Decimal, std::pair<bool, std::string>> orig;
+          if (detail) {
+            for (const auto& y : *detail) {
+              const auto& price = y.at(MarketDataMessage::DataFieldType::PRICE);
+              const auto& size = y.at(MarketDataMessage::DataFieldType::SIZE);
+              Decimal decimalPrice(price);
+              if (orig.find(decimalPrice) == orig.end()) {
+                auto it = snapshot.find(decimalPrice);
+                if (it != snapshot.end()) {
+                  orig.emplace(decimalPrice, std::make_pair(true, it->second));
+                } else {
+                  orig.emplace(decimalPrice, std::make_pair(false, std::string()));
+                }
+              }
+              this->updateOrderBook(snapshot, decimalPrice, size, this->sessionOptions.enableCheckOrderBookChecksum);
+            }
+          }
+          if (this->shouldAlignSnapshot) {
+            const std::size_t target = static_cast<std::size_t>(alignDepth);
+            while (snapshot.size() > target) {
+              auto evictIt = isBid ? snapshot.begin() : std::prev(snapshot.end());
+              if (orig.find(evictIt->first) == orig.end()) {
+                orig.emplace(evictIt->first, std::make_pair(true, evictIt->second));
+              }
+              snapshot.erase(evictIt);
+            }
+          }
+          const auto priceKey = isBid ? CCAPI_BEST_BID_N_PRICE : CCAPI_BEST_ASK_N_PRICE;
+          const auto sizeKey = isBid ? CCAPI_BEST_BID_N_SIZE : CCAPI_BEST_ASK_N_SIZE;
+          for (const auto& kv : orig) {
+            const auto& px = kv.first;
+            const bool existed = kv.second.first;
+            const auto& beforeVal = kv.second.second;
+            auto cur = snapshot.find(px);
+            if (cur == snapshot.end()) {
+              if (existed) {
+                Element element;
+                element.insert(priceKey, ConvertDecimalToString(px));
+                element.insert(sizeKey, "0");
+                elementList.emplace_back(std::move(element));
+              }
+            } else if (!existed || beforeVal != cur->second) {
+              Element element;
+              element.insert(priceKey, ConvertDecimalToString(px));
+              element.insert(sizeKey, cur->second);
+              elementList.emplace_back(std::move(element));
+            }
+          }
+        };
+        const std::vector<MarketDataMessage::TypeForDataPoint>* bidDetail = nullptr;
+        const std::vector<MarketDataMessage::TypeForDataPoint>* askDetail = nullptr;
+        for (const auto& x : input) {
+          if (x.first == MarketDataMessage::DataType::BID) {
+            bidDetail = &x.second;
+          } else if (x.first == MarketDataMessage::DataType::ASK) {
+            askDetail = &x.second;
+          } else {
+            CCAPI_LOGGER_WARN("extra type " + MarketDataMessage::dataTypeToString(x.first));
+          }
+        }
+        applyFastSide(true, snapshotBid, bidDetail);
+        applyFastSide(false, snapshotAsk, askDetail);
+        if (!elementList.empty()) {
+          Message message;
+          message.setTimeReceived(timeReceived);
+          message.setType(Message::Type::MARKET_DATA_EVENTS_MARKET_DEPTH);
+          message.setRecapType(Message::RecapType::NONE);
+          message.setTime(tp);
+          message.setElementList(elementList);
+          message.setCorrelationIdList(correlationIdList);
+          messageList.emplace_back(std::move(message));
+          event.addMessages(messageList);
+        }
+        return;
+      }
       std::map<Decimal, std::string> snapshotBidPrevious;
       this->copySnapshot(true, snapshotBid, snapshotBidPrevious, maxMarketDepth);
       std::map<Decimal, std::string> snapshotAskPrevious;

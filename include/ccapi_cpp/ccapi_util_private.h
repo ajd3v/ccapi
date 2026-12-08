@@ -757,10 +757,20 @@ class UtilAlgorithm {
     BIO* bio = BIO_new_mem_buf(keyPem.data(), static_cast<int>(keyPem.size()));
     if (!bio) return nullptr;
 
-    const EVP_PKEY_ASN1_METHOD* meth = EVP_PKEY_asn1_find_str(nullptr, "ED25519", -1);
-    if (!meth) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_KEYMGMT* keymgmt = EVP_KEYMGMT_fetch(nullptr, "ED25519", nullptr);
+    if (!keymgmt) {
+      BIO_free(bio);
       throw std::runtime_error("ED25519 is NOT supported in this OpenSSL build.");
     }
+    EVP_KEYMGMT_free(keymgmt);
+#else
+    const EVP_PKEY_ASN1_METHOD* meth = EVP_PKEY_asn1_find_str(nullptr, "ED25519", -1);
+    if (!meth) {
+      BIO_free(bio);
+      throw std::runtime_error("ED25519 is NOT supported in this OpenSSL build.");
+    }
+#endif
 
     EVP_PKEY* pkey = nullptr;
     if (password.empty()) {
